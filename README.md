@@ -83,7 +83,7 @@ python inspect_usb.py --port COM4 --model artifacts/final_yolo26s/best.pt --show
 | `--stable` | 3 | 같은 클래스가 이만큼 연속 검출돼야 확정 |
 | `--timeout` | 5 | 이 시간(초) 안에 확정 못 하면 X |
 | `--gray` | 끔 | 영상을 흑백으로 바꿔 판정 (흑백 학습 모델용) |
-| `--show` | 끔 | 검출 bbox가 그려진 영상 창 표시 |
+| `--show` | 끔 | 카메라 영상과 상태·판정·집계를 한 창에 표시 (창에서 `q`: 종료) |
 | `--set-roi` | 끔 | 판정 구역을 마우스로 지정해 `roi.json`에 저장하고 끝냄 |
 | `--roi X1 Y1 X2 Y2` | `roi.json` | 판정 구역을 직접 지정 (화면 비율 0~1). 둘 다 없으면 화면 전체 |
 | `--min-area` / `--max-area` | 0.1 / 5 | 상자 넓이가 화면의 이 % 범위를 벗어나면 버림 |
@@ -93,3 +93,5 @@ python inspect_usb.py --port COM4 --model artifacts/final_yolo26s/best.pt --show
 - 판정마다 `judgments.csv`에 시간·클래스·정상/불량·신뢰도·사진 이름을 기록하고, `captures/`에 bbox 사진, `captures/raw/`에 원본을 저장한다.
 - Ctrl+C로 끝내면 정상·불량·판정불가 개수를 출력한다.
 - `inspect_usb.py`의 `IMGSZ`는 사용하는 모델의 학습 imgsz와 맞춘다.
+- 대기 중에는 판정하지 않는다. `--show` 창도 `DETECT`를 받기 전에는 영상과 판정 구역만 보여 준다.
+- 감지가 안 되거나 판정이 이상하면 [`docs/troubleshooting.md`](docs/troubleshooting.md)의 점검 순서를 본다.

@@ -62,7 +62,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--gray", action="store_true", help="카메라 영상을 흑백으로 바꿔 판정한다 (흑백으로 학습한 모델용)")
     p.add_argument("--csv", default=str(HERE / "judgments.csv"), help="판정 기록 CSV 경로")
     p.add_argument("--photo-dir", default=str(HERE / "captures"), help="판정 순간 사진을 저장할 폴더")
-    p.add_argument("--show", action="store_true", help="탐색 중 영상과 판정 결과를 창으로 보여 준다")
+    p.add_argument("--show", action="store_true", help="카메라 영상과 상태·판정·집계를 한 창으로 보여 준다 (창에서 q: 종료)")
     p.add_argument("--set-roi", action="store_true",
                    help="카메라 화면에서 판정 구역(받침대 둘레)을 마우스로 지정해 roi.json에 저장하고 끝낸다")
     p.add_argument("--roi", type=float, nargs=4, metavar=("X1", "Y1", "X2", "Y2"),
@@ -208,9 +208,12 @@ class JudgmentLog:
 def open_camera(index: int) -> cv2.VideoCapture:
     cap = cv2.VideoCapture(index, cv2.CAP_DSHOW)
     cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
-    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
+    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 800)   # 학습 사진(1280x800)과 같은 크기
     if not cap.isOpened():
         raise RuntimeError(f"{index}번 카메라를 열 수 없습니다.")
+    ok, frame = cap.read()             # 요청한 크기를 카메라가 받아들였는지 실제 사진으로 확인한다
+    size = f"{frame.shape[1]}x{frame.shape[0]}" if ok else "읽기 실패"
+    print(f"카메라 {index}번 실제 해상도: {size}" + ("" if size == "1280x800" else "  ← 학습 사진(1280x800)과 다릅니다"))
     return cap
 
 
@@ -268,18 +271,122 @@ def top_detection(model, image_bgr: np.ndarray, conf: float, roi: Roi, min_area_
 
 def warm_up(model) -> None:
     """첫 판정은 GPU 준비 때문에 몇 초 걸리므로, 대기 상태에 들어가기 전에 빈 사진으로 한 번 돌려 둔다."""
-    blank_bgr = np.zeros((720, 1280, 3), np.uint8)
+    blank_bgr = np.zeros((800, 1280, 3), np.uint8)
     model.predict(blank_bgr, imgsz=IMGSZ, verbose=False)
 
 
-def show_frame(image_bgr: np.ndarray, text: str, color: tuple[int, int, int]) -> None:
-    view = image_bgr.copy()
-    cv2.putText(view, text, (20, 50), cv2.FONT_HERSHEY_SIMPLEX, 1.3, color, 3)
-    cv2.imshow("inspect", view)
-    cv2.waitKey(1)
+class Screen:
+    """--show 창. 왼쪽에 카메라 영상(bbox와 판정 구역), 오른쪽에 상태·마지막 판정·집계·최근 기록을 보여 준다.
+
+    cv2.putText는 한글을 그리지 못하므로 오른쪽 칸은 PIL로 그린다. 창에서 q나 Esc를 누르거나 창을 닫으면 끝낸다.
+    """
+    WINDOW = "USB inspect"
+    VIDEO_W, PANEL_W = 960, 380
+    # 색은 PIL 기준 (R, G, B)
+    VERDICT_RGB = {"정상": (90, 210, 110), "불량": (240, 80, 80), "판정불가": (170, 170, 170)}
+    STATE_RGB = {"대기 중": (170, 170, 170), "탐색 중": (255, 180, 40)}
+    TEXT_RGB, DIM_RGB, BG_RGB = (235, 235, 235), (140, 140, 140), (28, 28, 30)
+
+    def __init__(self, info: str):
+        from PIL import ImageFont      # ultralytics를 설치하면 함께 들어온다
+
+        def font(size: int, bold: bool = False):
+            try:
+                return ImageFont.truetype("malgunbd.ttf" if bold else "malgun.ttf", size)   # Windows의 맑은 고딕
+            except OSError:
+                return ImageFont.load_default()
+        self.f_small, self.f_mid, self.f_big = font(18), font(22, True), font(46, True)
+        self.info = info                       # 맨 아래에 적을 한 줄 (포트, 종료 방법)
+        self.last: tuple[str, str, str] | None = None   # 마지막 판정: (큰 글씨, 작은 글씨, 정상/불량/판정불가)
+        self.history: list[tuple[str, str]] = []        # 최근 판정: (한 줄, 정상/불량/판정불가), 새것이 앞
+
+    def add_result(self, best: Detection | None, verdict: str) -> None:
+        """확정된 판정을 오른쪽 칸에 올린다."""
+        now = datetime.now().strftime("%H:%M:%S")
+        if best is None:
+            self.last = ("판정 불가", f"X · {now}", verdict)
+            line = f"{now}   X       판정불가"
+        else:
+            name, kind, _ = class_info(best[0])
+            self.last = (f"{kind}타입 {verdict}", f"{name} · 신뢰도 {best[1]:.2f} · {now}", verdict)
+            line = f"{now}   {name}   {verdict}   {best[1]:.2f}"
+        self.history = [(line, verdict)] + self.history[:6]
+
+    def draw(self, image_bgr: np.ndarray, state: str, seeing: str, ignored: list[str], counts: dict[str, int]) -> None:
+        """image_bgr: bbox를 그린 (H, W, 3) uint8 사진. state: 대기 중 / 탐색 중 / 결과 표시. seeing: 지금 판정에 쓰는 검출."""
+        from PIL import Image, ImageDraw
+
+        h, w = image_bgr.shape[:2]
+        video = cv2.resize(image_bgr, (self.VIDEO_W, round(self.VIDEO_W * h / w)))
+        panel = Image.new("RGB", (self.PANEL_W, video.shape[0]), self.BG_RGB)
+        d = ImageDraw.Draw(panel)
+        x, y = 22, 18
+
+        def title(text: str) -> None:
+            nonlocal y
+            d.text((x, y), text, font=self.f_small, fill=self.DIM_RGB)
+            y += 26
+
+        title("상태")
+        state_rgb = self.VERDICT_RGB[self.last[2]] if state == "결과 표시" and self.last else self.STATE_RGB.get(state, self.TEXT_RGB)
+        d.text((x, y), state, font=self.f_mid, fill=state_rgb)
+        y += 44
+        title("지금 보이는 단자 (판정 구역 안)")
+        d.text((x, y), seeing, font=self.f_mid, fill=self.TEXT_RGB)
+        y += 34
+        for text in ignored[:2]:               # 판정 구역 밖이거나 크기가 맞지 않아 쓰지 않는 상자
+            d.text((x, y), f"제외: {text}", font=self.f_small, fill=self.DIM_RGB)
+            y += 24
+        y = max(y + 12, 208)
+        d.line((x, y, self.PANEL_W - x, y), fill=(70, 70, 70))
+        y += 14
+        title("마지막 판정")
+        if self.last is None:
+            d.text((x, y), "아직 없음", font=self.f_mid, fill=self.DIM_RGB)
+        else:
+            d.text((x, y), self.last[0], font=self.f_big, fill=self.VERDICT_RGB[self.last[2]])
+            d.text((x, y + 62), self.last[1], font=self.f_small, fill=self.TEXT_RGB)
+        y += 104
+        d.line((x, y, self.PANEL_W - x, y), fill=(70, 70, 70))
+        y += 14
+        title("집계")
+        cx = x
+        for verdict in ("정상", "불량", "판정불가"):
+            text = f"{verdict} {counts.get(verdict, 0)}"
+            d.text((cx, y), text, font=self.f_mid, fill=self.VERDICT_RGB[verdict])
+            cx += int(d.textlength(text, font=self.f_mid)) + 22
+        y += 48
+        title("최근 기록")
+        for line, verdict in self.history:
+            if y > video.shape[0] - 58:
+                break
+            d.text((x, y), line, font=self.f_small, fill=self.VERDICT_RGB[verdict])
+            y += 24
+        d.text((x, video.shape[0] - 32), self.info, font=self.f_small, fill=self.DIM_RGB)
+
+        panel_bgr = np.ascontiguousarray(np.asarray(panel)[:, :, ::-1])
+        cv2.imshow(self.WINDOW, np.hstack([video, panel_bgr]))
+        key = cv2.waitKey(1) & 0xFF
+        if key in (ord("q"), 27) or cv2.getWindowProperty(self.WINDOW, cv2.WND_PROP_VISIBLE) < 1:
+            raise KeyboardInterrupt        # Ctrl+C와 같게 처리해 집계를 출력하고 끝낸다
 
 
-def search_until_stable(model, cap, args) -> tuple[Detection | None, np.ndarray | None, np.ndarray | None, list[str]]:
+class LineReader:
+    """시리얼에서 완성된 줄만 꺼낸다. 읽는 시간이 짧아 줄 중간에서 끊겨도 다음에 이어 붙인다."""
+
+    def __init__(self, ser):
+        self.ser = ser
+        self.buf = b""
+
+    def read(self) -> list[str]:
+        self.buf += self.ser.read(max(self.ser.in_waiting, 1))    # 온 것이 없으면 ser.timeout만큼만 기다린다
+        *lines, self.buf = self.buf.split(b"\n")
+        return [line.decode("utf-8", errors="ignore").strip() for line in lines]
+
+
+def search_until_stable(model, cap, args, screen: Screen | None = None,
+                        counts: dict[str, int] | None = None,
+                        ) -> tuple[Detection | None, np.ndarray | None, np.ndarray | None, list[str]]:
     """DETECT 이후 물체가 카메라에 잡혀 판정이 안정될 때까지 검출을 반복한다.
 
     판정 구역(args.roi) 밖이거나 크기가 맞지 않는 상자는 세지 않는다.
@@ -296,12 +403,9 @@ def search_until_stable(model, cap, args) -> tuple[Detection | None, np.ndarray 
         last_raw = to_model_input(frame, args.gray)
         det, last_boxed, ignored = top_detection(model, last_raw, args.conf, args.roi, args.min_area, args.max_area)
         confirmed = stable.update(det)
-        if args.show:
-            if det is None:
-                text = f"searching... (ignored {len(ignored)})" if ignored else "searching..."
-            else:
-                text = f"{CLASSES[det[0]]} {det[1]:.2f} ({stable.count}/{stable.need})"
-            show_frame(last_boxed, text, (0, 200, 255))
+        if screen is not None:
+            seeing = "없음" if det is None else f"{CLASSES[det[0]]} {det[1]:.2f}  ({stable.count}/{stable.need})"
+            screen.draw(last_boxed, "탐색 중", seeing, ignored, counts or {})
         if confirmed is not None:
             return confirmed, last_raw, last_boxed, ignored
     return None, last_raw, last_boxed, ignored
@@ -346,10 +450,10 @@ def save_photos(photo_dir: Path, raw_bgr: np.ndarray | None, boxed_bgr: np.ndarr
 
 
 # ---------------------------------------------------------------- 메인 루프
-def handle_detect(model, cap, ser, log: JudgmentLog, args) -> None:
+def handle_detect(model, cap, ser, log: JudgmentLog, args, screen: Screen | None = None) -> None:
     """DETECT 한 번을 처리한다: 탐색 → 사진 저장 → 전송 → 기록."""
     started = time.monotonic()
-    best, raw, boxed, ignored = search_until_stable(model, cap, args)
+    best, raw, boxed, ignored = search_until_stable(model, cap, args, screen, log.counts)
     msg = to_message(best)
     ser.write((msg + "\n").encode("ascii"))
     photo = save_photos(Path(args.photo_dir), raw, boxed, best)
@@ -360,8 +464,8 @@ def handle_detect(model, cap, ser, log: JudgmentLog, args) -> None:
     if ignored:
         # 진짜 단자가 여기 나오면 판정 구역(--set-roi)이나 크기 범위(--min-area, --max-area)를 고친다.
         print(f"    판정에 쓰지 않은 상자: {', '.join(ignored)}")
-    if args.show and boxed is not None:
-        show_frame(boxed, f"RESULT: {shown}", (0, 0, 255))
+    if screen is not None:
+        screen.add_result(best, verdict)
 
 
 def main() -> None:
@@ -388,22 +492,34 @@ def main() -> None:
     check_model_names(model.names)
     warm_up(model)
     log = JudgmentLog(Path(args.csv))
-    cap = open_camera(args.camera)     # 대기 중에는 카메라를 열어 두기만 하고 판정하지 않는다
+    cap = open_camera(args.camera)     # 대기 중에는 판정하지 않는다 (--show면 영상만 보여 준다)
+    screen = Screen(f"포트 {args.port} · 카메라 {args.camera}번 · q: 종료") if args.show else None
 
-    ser = serial.Serial(args.port, BAUD, timeout=0.1)
+    # --show일 때는 영상이 끊기지 않게 시리얼을 짧게만 기다린다.
+    ser = serial.Serial(args.port, BAUD, timeout=0.01 if args.show else 0.1)
     time.sleep(PORT_WAIT_SEC)
     ser.reset_input_buffer()
-    print(f"대기 중... (포트 {args.port}, 기록 {args.csv}, 끝내려면 Ctrl+C)")
+    reader = LineReader(ser)
+    print(f"대기 중... (포트 {args.port}, 기록 {args.csv}, 끝내려면 Ctrl+C" + (" 또는 창에서 q)" if args.show else ")"))
 
+    state = "대기 중"
     try:
         while True:
-            line = ser.readline().decode("utf-8", errors="ignore").strip()
-            if args.show:
-                cv2.waitKey(1)         # 대기 중에도 창이 멈추지 않게 한다
-            if line == "DETECT":
-                handle_detect(model, cap, ser, log, args)
-            elif line == "CLEAR":
-                print(f"[{datetime.now():%H:%M:%S}] CLEAR → 대기")
+            for line in reader.read():
+                if line == "DETECT":
+                    handle_detect(model, cap, ser, log, args, screen)
+                    state = "결과 표시"        # 아두이노가 LED로 결과를 보여 주는 동안
+                elif line == "CLEAR":
+                    print(f"[{datetime.now():%H:%M:%S}] CLEAR → 대기")
+                    state = "대기 중"
+            if screen is not None:
+                ok, frame = cap.read()
+                if not ok:
+                    continue
+                # 과제 조건: DETECT를 받았을 때만 판정한다. 여기서는 YOLO를 돌리지 않고 영상과 판정 구역만 보여 준다.
+                view = to_model_input(frame, args.gray)
+                draw_roi(view, args.roi)
+                screen.draw(view, state, "DETECT를 기다리는 중", [], log.counts)
     except KeyboardInterrupt:
         pass
     finally:
