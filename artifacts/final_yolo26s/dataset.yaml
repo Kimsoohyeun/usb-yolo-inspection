@@ -1,0 +1,12 @@
+path: C:/Users/Admin/Desktop/WorkSpace/usb_yolo_inspection/dataset
+train: images/train
+val: images/val
+
+# 번호 순서는 아두이노 LED 표(0~5)와 같아야 한다
+names:
+  0: A_ok
+  1: A_ng
+  2: B_ok
+  3: B_ng
+  4: C_ok
+  5: C_ng

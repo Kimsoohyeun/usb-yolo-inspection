@@ -1,0 +1,22 @@
+# 데이터와 사진 (용량이 크고 얼굴이 찍혀 있어 올리지 않는다)
+dataset/
+dataset_raw/
+dataset_rejected/
+autolabel/
+captures/
+runs/
+
+# 실행 기록
+judgments*.csv
+train_log.txt
+
+# 모델 가중치: 제출용 최종 모델만 올린다
+*.pt
+!artifacts/final_yolo26s/best.pt
+artifacts/locator_r1/
+
+# Python / 도구
+__pycache__/
+*.pyc
+.vscode/
+.pio/
