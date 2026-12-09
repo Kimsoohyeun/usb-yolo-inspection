@@ -10,6 +10,12 @@
 
 물체가 센서를 지나 카메라 앞으로 오는 데 시간이 걸려도, 들어오는 순간까지 기다렸다가 판정한다.
 
+판정 구역:
+    화면에 다른 물체가 보여도 그것으로 판정하지 않게, 받침대 둘레(판정 구역) 안에 있고 단자 크기에 맞는 상자만 쓴다.
+    받침대와 카메라를 고정한 뒤 처음 한 번 지정한다 (아두이노 없이 카메라만 있으면 된다):
+        python inspect_usb.py --set-roi
+    지정한 구역은 roi.json에 저장되고 다음 실행부터 자동으로 쓰인다. 지정하지 않으면 화면 전체를 본다.
+
 실행 예:
     conda activate myenv
     python inspect_usb.py --port COM4 --model artifacts/final_yolo26s/best.pt --show
@@ -19,6 +25,7 @@
 """
 import argparse
 import csv
+import json
 import time
 from datetime import datetime
 from pathlib import Path
@@ -33,13 +40,17 @@ TYPE_NAMES = ["A", "B", "C"]
 CSV_HEADER = ["시간", "클래스번호", "클래스", "종류", "판정", "신뢰도", "사진"]
 IMGSZ = 1280    # 학습과 같은 입력 크기로 판정한다. 팀원이 다른 크기로 학습했다면 맞춰 바꾼다.
 HERE = Path(__file__).resolve().parent
+ROI_FILE = HERE / "roi.json"    # --set-roi로 지정한 판정 구역을 저장하는 파일. 카메라나 받침대를 옮기면 다시 지정한다
 
 Detection = tuple[int, float]   # (클래스 번호, 신뢰도)
+Box = tuple[float, float, float, float]   # 상자 (x1, y1, x2, y2), 픽셀
+Roi = tuple[float, float, float, float]   # 판정 구역 (x1, y1, x2, y2), 화면 가로·세로에 대한 비율 0~1
+FULL_FRAME: Roi = (0.0, 0.0, 1.0, 1.0)    # 판정 구역을 지정하지 않았을 때: 화면 전체
 
 
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="USB 단자 불량 판별 (아두이노 + YOLO)")
-    p.add_argument("--port", required=True, help="아두이노 포트, 예: COM4")
+    p.add_argument("--port", help="아두이노 포트, 예: COM4 (--set-roi일 때는 필요 없다)")
     p.add_argument("--model", default=str(HERE / "best.pt"), help="학습한 best.pt 경로")
     p.add_argument("--camera", type=int, default=1,
                    help="카메라 번호 (외장 흑백 캠 LRCP V720P = 1, 노트북 내장 = 0). USB 포트를 바꾸면 번호가 바뀔 수 있다")
@@ -52,7 +63,17 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--csv", default=str(HERE / "judgments.csv"), help="판정 기록 CSV 경로")
     p.add_argument("--photo-dir", default=str(HERE / "captures"), help="판정 순간 사진을 저장할 폴더")
     p.add_argument("--show", action="store_true", help="탐색 중 영상과 판정 결과를 창으로 보여 준다")
-    return p.parse_args()
+    p.add_argument("--set-roi", action="store_true",
+                   help="카메라 화면에서 판정 구역(받침대 둘레)을 마우스로 지정해 roi.json에 저장하고 끝낸다")
+    p.add_argument("--roi", type=float, nargs=4, metavar=("X1", "Y1", "X2", "Y2"),
+                   help="판정 구역을 직접 준다 (화면 비율 0~1). 주지 않으면 roi.json, 그것도 없으면 화면 전체")
+    p.add_argument("--min-area", type=float, default=0.1,
+                   help="상자 넓이가 화면의 이 %%보다 작으면 버린다 (학습 사진의 단자 상자는 0.23~3.09%%)")
+    p.add_argument("--max-area", type=float, default=5.0, help="상자 넓이가 화면의 이 %%보다 크면 버린다")
+    args = p.parse_args()
+    if not args.set_roi and not args.port:
+        p.error("--port가 필요합니다. 예: --port COM4")
+    return args
 
 
 # ---------------------------------------------------------------- 판정 규칙 (하드웨어 없이 시험 가능)
@@ -72,6 +93,43 @@ def check_model_names(names: dict[int, str]) -> None:
     if model_order != CLASSES:
         raise ValueError(f"모델의 클래스 순서가 다릅니다.\n  모델: {model_order}\n  필요: {CLASSES}\n"
                          "데이터셋 yaml의 names 순서를 맞춰 다시 학습하세요.")
+
+
+def reject_reason(box: Box, img_w: int, img_h: int, roi: Roi,
+                  min_area_pct: float, max_area_pct: float) -> str | None:
+    """상자를 판정에 쓰지 않는 이유. 쓸 수 있으면 None.
+
+    상자 중심이 판정 구역 밖이거나, 넓이(화면 대비 %)가 단자 크기 범위를 벗어나면 버린다.
+    받침대 밖의 다른 물체가 단자로 잘못 검출돼도 판정에 끼어들지 못하게 한다.
+    """
+    x1, y1, x2, y2 = box
+    cx, cy = (x1 + x2) / 2 / img_w, (y1 + y2) / 2 / img_h
+    if not (roi[0] <= cx <= roi[2] and roi[1] <= cy <= roi[3]):
+        return "구역 밖"
+    area_pct = (x2 - x1) * (y2 - y1) / (img_w * img_h) * 100
+    if not (min_area_pct <= area_pct <= max_area_pct):
+        return f"크기 {area_pct:.2f}%"
+    return None
+
+
+def check_roi(values) -> Roi:
+    """판정 구역 값 4개가 화면 비율 0~1이고 x1 < x2, y1 < y2인지 확인해 튜플로 돌려준다."""
+    if len(values) != 4:
+        raise ValueError(f"판정 구역은 값 4개(x1 y1 x2 y2)여야 합니다: {list(values)}")
+    x1, y1, x2, y2 = (float(v) for v in values)
+    if not (0 <= x1 < x2 <= 1 and 0 <= y1 < y2 <= 1):
+        raise ValueError(f"판정 구역이 잘못됐습니다: {list(values)}\n"
+                         "화면 비율 0~1로 x1 < x2, y1 < y2 여야 합니다.")
+    return (x1, y1, x2, y2)
+
+
+def load_roi(cli_roi: list[float] | None, path: Path) -> tuple[Roi, str]:
+    """판정 구역과 그 출처. --roi가 먼저이고, 없으면 roi.json, 그것도 없으면 화면 전체."""
+    if cli_roi is not None:
+        return check_roi(cli_roi), "--roi"
+    if path.exists():
+        return check_roi(json.loads(path.read_text(encoding="utf-8"))["roi"]), path.name
+    return FULL_FRAME, "미설정"
 
 
 class StableDetector:
@@ -177,12 +235,35 @@ def to_model_input(frame: np.ndarray, gray: bool) -> np.ndarray:
     return frame
 
 
-def top_detection(model, image_bgr: np.ndarray, conf: float) -> tuple[Detection | None, np.ndarray]:
-    """사진 한 장에서 신뢰도가 가장 높은 검출 하나(없으면 None)와, 모든 bbox를 그린 (H, W, 3) BGR 사진."""
+def draw_roi(image_bgr: np.ndarray, roi: Roi) -> None:
+    """판정 구역을 노란 사각형으로 그린다 (화면 전체일 때는 그리지 않는다). image_bgr: (H, W, 3) uint8, 그 위에 바로 그린다."""
+    if roi == FULL_FRAME:
+        return
+    h, w = image_bgr.shape[:2]
+    cv2.rectangle(image_bgr, (int(roi[0] * w), int(roi[1] * h)),
+                  (int(roi[2] * w) - 1, int(roi[3] * h) - 1), (0, 255, 255), 2)
+
+
+def top_detection(model, image_bgr: np.ndarray, conf: float, roi: Roi, min_area_pct: float,
+                  max_area_pct: float) -> tuple[Detection | None, np.ndarray, list[str]]:
+    """사진 한 장에서 판정에 쓸 검출 하나를 고른다.
+
+    반환: (판정 구역 안에 있고 크기가 맞는 검출 중 신뢰도가 가장 높은 것 또는 None,
+           모든 bbox와 판정 구역을 그린 (H, W, 3) BGR 사진,
+           조건에 맞지 않아 버린 검출마다 그 이유)
+    """
     result = model.predict(image_bgr, conf=conf, imgsz=IMGSZ, verbose=False)[0]
-    dets = [(int(c), float(s)) for c, s in zip(result.boxes.cls.tolist(), result.boxes.conf.tolist())]
-    boxed_bgr = result.plot()      # ultralytics가 bbox·클래스·신뢰도를 그려 BGR 배열로 돌려준다
-    return (max(dets, key=lambda d: d[1]) if dets else None), boxed_bgr
+    img_h, img_w = image_bgr.shape[:2]
+    dets, ignored = [], []
+    for c, s, box in zip(result.boxes.cls.tolist(), result.boxes.conf.tolist(), result.boxes.xyxy.tolist()):
+        reason = reject_reason(box, img_w, img_h, roi, min_area_pct, max_area_pct)
+        if reason is None:
+            dets.append((int(c), float(s)))
+        else:
+            ignored.append(f"{CLASSES[int(c)]} {s:.2f} ({reason})")
+    boxed_bgr = result.plot()      # ultralytics가 bbox·클래스·신뢰도를 그려 BGR 배열로 돌려준다 (버린 상자도 보인다)
+    draw_roi(boxed_bgr, roi)
+    return (max(dets, key=lambda d: d[1]) if dets else None), boxed_bgr, ignored
 
 
 def warm_up(model) -> None:
@@ -198,27 +279,52 @@ def show_frame(image_bgr: np.ndarray, text: str, color: tuple[int, int, int]) ->
     cv2.waitKey(1)
 
 
-def search_until_stable(model, cap, args) -> tuple[Detection | None, np.ndarray | None, np.ndarray | None]:
+def search_until_stable(model, cap, args) -> tuple[Detection | None, np.ndarray | None, np.ndarray | None, list[str]]:
     """DETECT 이후 물체가 카메라에 잡혀 판정이 안정될 때까지 검출을 반복한다.
 
-    반환: (확정된 검출 또는 None, 마지막 원본 사진, 같은 사진에 bbox를 그린 것). 사진은 (H, W, 3) BGR 또는 None.
+    판정 구역(args.roi) 밖이거나 크기가 맞지 않는 상자는 세지 않는다.
+    반환: (확정된 검출 또는 None, 마지막 원본 사진, 같은 사진에 bbox를 그린 것, 마지막 사진에서 버린 검출과 이유).
+          사진은 (H, W, 3) BGR 또는 None.
     """
     stable = StableDetector(args.stable)
     deadline = time.monotonic() + args.timeout
-    last_raw, last_boxed = None, None
+    last_raw, last_boxed, ignored = None, None, []
     while time.monotonic() < deadline:
         frame = grab_fresh_frame(cap)
         if frame is None:
             continue
         last_raw = to_model_input(frame, args.gray)
-        det, last_boxed = top_detection(model, last_raw, args.conf)
+        det, last_boxed, ignored = top_detection(model, last_raw, args.conf, args.roi, args.min_area, args.max_area)
         confirmed = stable.update(det)
         if args.show:
-            text = "searching..." if det is None else f"{CLASSES[det[0]]} {det[1]:.2f} ({stable.count}/{stable.need})"
+            if det is None:
+                text = f"searching... (ignored {len(ignored)})" if ignored else "searching..."
+            else:
+                text = f"{CLASSES[det[0]]} {det[1]:.2f} ({stable.count}/{stable.need})"
             show_frame(last_boxed, text, (0, 200, 255))
         if confirmed is not None:
-            return confirmed, last_raw, last_boxed
-    return None, last_raw, last_boxed
+            return confirmed, last_raw, last_boxed, ignored
+    return None, last_raw, last_boxed, ignored
+
+
+def set_roi(cap: cv2.VideoCapture, gray: bool, path: Path) -> None:
+    """카메라 화면에서 판정 구역을 마우스로 끌어 지정하고 path에 저장한다 (화면 비율이라 해상도가 달라도 쓸 수 있다)."""
+    frame = None
+    for _ in range(10):            # 카메라가 밝기를 맞출 때까지 처음 몇 장은 버린다
+        frame = grab_fresh_frame(cap)
+    if frame is None:
+        raise RuntimeError("카메라에서 사진을 읽지 못했습니다.")
+    image_bgr = to_model_input(frame, gray)
+    print("받침대 둘레를 마우스로 끌어 사각형을 그리고 Enter(또는 Space)를 누르세요. 취소는 c.")
+    x, y, w, h = cv2.selectROI("set ROI: drag around the stand, ENTER = save, c = cancel", image_bgr,
+                               showCrosshair=False)
+    if w == 0 or h == 0:
+        print("판정 구역을 지정하지 않았습니다. 저장하지 않고 끝냅니다.")
+        return
+    img_h, img_w = image_bgr.shape[:2]
+    roi = check_roi([round(v, 4) for v in (x / img_w, y / img_h, (x + w) / img_w, (y + h) / img_h)])
+    path.write_text(json.dumps({"roi": list(roi)}) + "\n", encoding="utf-8")
+    print(f"판정 구역 저장: x {roi[0]:.2f}~{roi[2]:.2f}, y {roi[1]:.2f}~{roi[3]:.2f} → {path}")
 
 
 def save_photos(photo_dir: Path, raw_bgr: np.ndarray | None, boxed_bgr: np.ndarray | None,
@@ -243,7 +349,7 @@ def save_photos(photo_dir: Path, raw_bgr: np.ndarray | None, boxed_bgr: np.ndarr
 def handle_detect(model, cap, ser, log: JudgmentLog, args) -> None:
     """DETECT 한 번을 처리한다: 탐색 → 사진 저장 → 전송 → 기록."""
     started = time.monotonic()
-    best, raw, boxed = search_until_stable(model, cap, args)
+    best, raw, boxed, ignored = search_until_stable(model, cap, args)
     msg = to_message(best)
     ser.write((msg + "\n").encode("ascii"))
     photo = save_photos(Path(args.photo_dir), raw, boxed, best)
@@ -251,12 +357,30 @@ def handle_detect(model, cap, ser, log: JudgmentLog, args) -> None:
     shown = "X (검출 없음)" if best is None else f"{CLASSES[best[0]]} ({best[1]:.2f})"
     print(f"[{datetime.now():%H:%M:%S}] DETECT → {shown} → {verdict}, 전송: {msg}, "
           f"{time.monotonic() - started:.1f}초, 사진: {photo or '-'}")
+    if ignored:
+        # 진짜 단자가 여기 나오면 판정 구역(--set-roi)이나 크기 범위(--min-area, --max-area)를 고친다.
+        print(f"    판정에 쓰지 않은 상자: {', '.join(ignored)}")
     if args.show and boxed is not None:
         show_frame(boxed, f"RESULT: {shown}", (0, 0, 255))
 
 
 def main() -> None:
     args = parse_args()
+    if args.set_roi:                   # 판정 구역만 지정하고 끝낸다 (모델·아두이노 없이 카메라만 쓴다)
+        cap = open_camera(args.camera)
+        try:
+            set_roi(cap, args.gray, ROI_FILE)
+        finally:
+            cap.release()
+            cv2.destroyAllWindows()
+        return
+    args.roi, roi_source = load_roi(args.roi, ROI_FILE)
+    if args.roi == FULL_FRAME:
+        print("판정 구역: 화면 전체 (미설정). 받침대만 보게 하려면 먼저 python inspect_usb.py --set-roi")
+    else:
+        print(f"판정 구역: x {args.roi[0]:.2f}~{args.roi[2]:.2f}, y {args.roi[1]:.2f}~{args.roi[3]:.2f} ({roi_source})")
+    print(f"상자 넓이: 화면의 {args.min_area}~{args.max_area}% 만 판정에 쓴다")
+
     import serial                      # pyserial
     from ultralytics import YOLO
 

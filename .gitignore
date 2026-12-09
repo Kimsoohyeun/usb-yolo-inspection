@@ -10,6 +10,9 @@ runs/
 judgments*.csv
 train_log.txt
 
+# 장치마다 다른 설정 (카메라·받침대 위치에 따라 달라진다)
+roi.json
+
 # 모델 가중치: 제출용 최종 모델만 올린다
 *.pt
 !artifacts/final_yolo26s/best.pt

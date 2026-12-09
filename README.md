@@ -63,7 +63,14 @@ pip install ultralytics opencv-python pyserial
 ```
 
 1. 아두이노에 `arduino/usb_inspector/usb_inspector.ino`를 올린다 (PlatformIO면 `env:uno`로 Upload).
-2. 시리얼 모니터를 닫고 실행한다.
+2. 받침대와 카메라를 고정하고 판정 구역을 한 번 지정한다 (아두이노 없이 카메라만 쓴다).
+   화면에서 받침대 둘레를 마우스로 끌고 Enter를 누르면 `roi.json`에 저장되고, 다음 실행부터 자동으로 쓰인다.
+
+```powershell
+python inspect_usb.py --set-roi
+```
+
+3. 시리얼 모니터를 닫고 실행한다.
 
 ```powershell
 python inspect_usb.py --port COM4 --model artifacts/final_yolo26s/best.pt --show
@@ -77,7 +84,12 @@ python inspect_usb.py --port COM4 --model artifacts/final_yolo26s/best.pt --show
 | `--timeout` | 5 | 이 시간(초) 안에 확정 못 하면 X |
 | `--gray` | 끔 | 영상을 흑백으로 바꿔 판정 (흑백 학습 모델용) |
 | `--show` | 끔 | 검출 bbox가 그려진 영상 창 표시 |
+| `--set-roi` | 끔 | 판정 구역을 마우스로 지정해 `roi.json`에 저장하고 끝냄 |
+| `--roi X1 Y1 X2 Y2` | `roi.json` | 판정 구역을 직접 지정 (화면 비율 0~1). 둘 다 없으면 화면 전체 |
+| `--min-area` / `--max-area` | 0.1 / 5 | 상자 넓이가 화면의 이 % 범위를 벗어나면 버림 |
 
+- 상자 중심이 판정 구역 밖이거나 크기가 범위를 벗어난 검출은 판정에 쓰지 않는다. 받침대 밖의 다른 물체가 단자로 잘못 검출돼도 그것으로 확정하지 않게 하기 위한 것이다.
+  `--show` 창에는 구역이 노란 사각형으로 보이고, 버린 상자는 터미널에 이유(구역 밖 / 크기)와 함께 출력된다.
 - 판정마다 `judgments.csv`에 시간·클래스·정상/불량·신뢰도·사진 이름을 기록하고, `captures/`에 bbox 사진, `captures/raw/`에 원본을 저장한다.
 - Ctrl+C로 끝내면 정상·불량·판정불가 개수를 출력한다.
 - `inspect_usb.py`의 `IMGSZ`는 사용하는 모델의 학습 imgsz와 맞춘다.
